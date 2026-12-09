@@ -45,6 +45,26 @@ function getObjectHash( object ) {
 
 }
 
+// Returns a key for the primitive program parameters, which include the material's custom program cache key, so
+// materials with the same key generate the same shader
+function getParametersCacheKey( parameters ) {
+
+	let key = '';
+	for ( const name in parameters ) {
+
+		const value = parameters[ name ];
+		if ( typeof value !== 'object' && typeof value !== 'function' ) {
+
+			key += value + ',';
+
+		}
+
+	}
+
+	return key;
+
+}
+
 // Mirrors WebGLUniforms.seqWithValue from WebGLRenderer
 function generateUniformsList( program, uniforms ) {
 
@@ -278,6 +298,8 @@ export class WebGLNodesHandler {
 		this.nodeFrame = new NodeFrame();
 		this.sceneContexts = new WeakMap();
 		this.programCache = new Map();
+		this.builderCache = new Map();
+		this.builderCacheKeys = new WeakMap();
 		this.renderStack = [];
 
 		const self = this;
@@ -297,6 +319,7 @@ export class WebGLNodesHandler {
 
 			}
 
+			self.releaseBuilder( this );
 			this.removeEventListener( 'dispose', self.onDisposeMaterialCallback );
 
 		};
@@ -465,6 +488,8 @@ export class WebGLNodesHandler {
 			getOutputCallback,
 			onDisposeMaterialCallback,
 			renderStack,
+			builderCache,
+			builderCacheKeys,
 		} = this;
 
 		const {
@@ -483,16 +508,37 @@ export class WebGLNodesHandler {
 		nodeFrame.material = material;
 		nodeFrame.object = object;
 
-		// create & run the builder
-		const builder = new WebGLNodeBuilder( object, renderer );
-		builder.scene = scene;
-		builder.camera = camera;
-		builder.material = material;
-		builder.fogNode = fogNode;
-		builder.environmentNode = environmentNode;
-		builder.lightsNode = lightsNode;
-		builder.context.getOutput = getOutputCallback;
-		builder.build();
+		// reuse the node build of materials with the same program parameters, such as instances of the same node
+		// material, since their uniform nodes are updated for each material before it renders
+		const cacheKey = getParametersCacheKey( parameters );
+		let entry = builderCache.get( cacheKey );
+		if ( entry === undefined ) {
+
+			// create & run the builder
+			const builder = new WebGLNodeBuilder( object, renderer );
+			builder.scene = scene;
+			builder.camera = camera;
+			builder.material = material;
+			builder.fogNode = fogNode;
+			builder.environmentNode = environmentNode;
+			builder.lightsNode = lightsNode;
+			builder.context.getOutput = getOutputCallback;
+			builder.build();
+
+			entry = { builder, count: 0 };
+			builderCache.set( cacheKey, entry );
+
+		}
+
+		if ( builderCacheKeys.get( material ) !== cacheKey ) {
+
+			this.releaseBuilder( material );
+			builderCacheKeys.set( material, cacheKey );
+			entry.count ++;
+
+		}
+
+		const { builder } = entry;
 
 		// update the shader parameters and geometry for program creation and rendering
 		this.updateShaderParameters( builder, parameters );
@@ -506,6 +552,27 @@ export class WebGLNodesHandler {
 		material._latestBuilder = builder;
 		material.addEventListener( 'dispose', onDisposeMaterialCallback );
 		this.updateNodes( builder.updateNodes );
+
+	}
+
+	releaseBuilder( material ) {
+
+		// release the material's shared node build, deleting the build once no material uses it
+		const { builderCache, builderCacheKeys } = this;
+		const cacheKey = builderCacheKeys.get( material );
+		if ( cacheKey !== undefined ) {
+
+			const entry = builderCache.get( cacheKey );
+			entry.count --;
+			if ( entry.count === 0 ) {
+
+				builderCache.delete( cacheKey );
+
+			}
+
+			builderCacheKeys.delete( material );
+
+		}
 
 	}
 
