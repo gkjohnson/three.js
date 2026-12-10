@@ -296,7 +296,7 @@ export class WebGLNodesHandler {
 		this.sceneContexts = new WeakMap();
 		this.programCache = new Map();
 		this.nodeBuilderCache = new Map();
-		this.materialBuilderInfo = new WeakMap();
+		this.materialNodeBuilderStates = new WeakMap();
 		this.renderStack = [];
 
 		const self = this;
@@ -317,20 +317,20 @@ export class WebGLNodesHandler {
 			}
 
 			// release the node builds, removing those that are no longer used by any material
-			const { nodeBuilderCache, materialBuilderInfo } = self;
-			materialBuilderInfo.get( this ).forEach( builderInfo => {
+			const { nodeBuilderCache, materialNodeBuilderStates } = self;
+			materialNodeBuilderStates.get( this ).forEach( nodeBuilderState => {
 
-				builderInfo.usedTimes --;
+				nodeBuilderState.usedTimes --;
 
-				if ( builderInfo.usedTimes === 0 ) {
+				if ( nodeBuilderState.usedTimes === 0 ) {
 
-					nodeBuilderCache.delete( builderInfo.cacheKey );
+					nodeBuilderCache.delete( nodeBuilderState.cacheKey );
 
 				}
 
 			} );
 
-			materialBuilderInfo.delete( this );
+			materialNodeBuilderStates.delete( this );
 
 			this.removeEventListener( 'dispose', self.onDisposeMaterialCallback );
 
@@ -501,7 +501,7 @@ export class WebGLNodesHandler {
 			onDisposeMaterialCallback,
 			renderStack,
 			nodeBuilderCache,
-			materialBuilderInfo,
+			materialNodeBuilderStates,
 		} = this;
 
 		const {
@@ -522,8 +522,8 @@ export class WebGLNodesHandler {
 
 		// mirrors NodeManager.getForRender from WebGPURenderer
 		const cacheKey = programCacheKey + getMorphTargetsCacheKey( object.geometry );
-		let builderInfo = nodeBuilderCache.get( cacheKey );
-		if ( builderInfo === undefined ) {
+		let nodeBuilderState = nodeBuilderCache.get( cacheKey );
+		if ( nodeBuilderState === undefined ) {
 
 			// create & run the builder
 			const builder = new WebGLNodeBuilder( object, renderer );
@@ -536,27 +536,27 @@ export class WebGLNodesHandler {
 			builder.context.getOutput = getOutputCallback;
 			builder.build();
 
-			builderInfo = { builder, cacheKey, usedTimes: 0 };
+			nodeBuilderState = { builder, cacheKey, usedTimes: 0 };
 
 			if ( builder.objectSpecific === false ) {
 
-				nodeBuilderCache.set( cacheKey, builderInfo );
+				nodeBuilderCache.set( cacheKey, nodeBuilderState );
 
 			}
 
 		}
 
-		builderInfo.usedTimes ++;
+		nodeBuilderState.usedTimes ++;
 
-		if ( ! materialBuilderInfo.has( material ) ) {
+		if ( ! materialNodeBuilderStates.has( material ) ) {
 
-			materialBuilderInfo.set( material, [] );
+			materialNodeBuilderStates.set( material, [] );
 
 		}
 
-		materialBuilderInfo.get( material ).push( builderInfo );
+		materialNodeBuilderStates.get( material ).push( nodeBuilderState );
 
-		const { builder } = builderInfo;
+		const { builder } = nodeBuilderState;
 
 		// update the shader parameters and geometry for program creation and rendering
 		this.updateShaderParameters( builder, parameters );
