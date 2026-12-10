@@ -2277,7 +2277,7 @@ class WebGLRenderer {
 				// Use node builder for node materials if available
 				if ( _nodesHandler !== null && material.isNodeMaterial ) {
 
-					_nodesHandler.build( material, object, parameters );
+					_nodesHandler.build( material, object, parameters, programCacheKey );
 
 				}
 
@@ -2579,19 +2579,21 @@ class WebGLRenderer {
 
 				program = ( needsProgramVariant === true ) ? getProgramVariant( material, scene, object, colorSpace, toneMapping ) : getProgram( material, scene, object );
 
-				// notify the node builder that the program has changed so uniforms and update nodes can
-				// be cached and triggered.
-				if ( _nodesHandler && material.isNodeMaterial ) {
-
-					_nodesHandler.onUpdateProgram( material, program, materialProperties );
-
-				}
-
 			}
 
 			let refreshProgram = false;
 			let refreshMaterial = false;
 			let refreshLights = false;
+
+			// update the nodes and uniforms for the object being drawn
+			if ( _nodesHandler !== null && material.isNodeMaterial ) {
+
+				refreshMaterial = _nodesHandler.updateForRender( material, object, program, materialProperties );
+
+				// nodes can render and use texture units
+				textures.resetTextureUnits();
+
+			}
 
 			const p_uniforms = program.getUniforms(),
 				m_uniforms = materialProperties.uniforms;

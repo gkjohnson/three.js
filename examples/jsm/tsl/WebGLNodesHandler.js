@@ -37,11 +37,55 @@ import {
 // - Fog / environment do not automatically update - must call "dispose"
 // - instanced mesh geometry cannot be shared
 
+const _geometryCacheKeys = new WeakMap();
+
+function onGeometryDispose( { target } ) {
+
+	target.removeEventListener( 'dispose', onGeometryDispose );
+	_geometryCacheKeys.delete( target );
+
+}
+
+// Mirrors RenderObject.getGeometryCacheKey from WebGPURenderer. The attributes impact the resulting shader while the
+// morph targets are stored in textures that are used by the nodes.
+function getGeometryCacheKeys( geometry ) {
+
+	let cacheKeys = _geometryCacheKeys.get( geometry );
+	if ( cacheKeys === undefined ) {
+
+		cacheKeys = { attributes: '', morphTargets: '' };
+
+		for ( const name of Object.keys( geometry.attributes ).sort() ) {
+
+			// skip the attributes added by the handler
+			if ( /^nodeAttribute\d+$/.test( name ) ) continue;
+
+			const { array, type, itemSize, normalized } = geometry.attributes[ name ];
+			cacheKeys.attributes += name + ',' + ( array ? array.constructor.name : type ) + ',' + itemSize + ',' + normalized + ',';
+
+		}
+
+		for ( const name of Object.keys( geometry.morphAttributes ).sort() ) {
+
+			cacheKeys.morphTargets += ',morph-' + name + ',' + geometry.morphAttributes[ name ].map( attribute => attribute.id ).join();
+
+		}
+
+		_geometryCacheKeys.set( geometry, cacheKeys );
+		geometry.addEventListener( 'dispose', onGeometryDispose );
+
+	}
+
+	return cacheKeys;
+
+}
+
 // hash any object parameters that will impact the resulting shader so we can force
 // a program update
 function getObjectHash( object ) {
 
-	return '' + object.receiveShadow;
+	const boneCount = object.skeleton ? object.skeleton.bones.length : 0;
+	return getGeometryCacheKeys( object.geometry ).attributes + boneCount + ',' + object.receiveShadow;
 
 }
 
@@ -312,6 +356,24 @@ export class WebGLNodesHandler {
 
 		};
 
+		this.onDisposeObjectCallback = function () {
+
+			// dispose of the data built specifically for the object
+			self.programCache.forEach( programs => programs.forEach( ( { uniformsGroups, objectId }, key ) => {
+
+				if ( objectId === this.uuid ) {
+
+					uniformsGroups.forEach( u => u.dispose() );
+					programs.delete( key );
+
+				}
+
+			} ) );
+
+			this.removeEventListener( 'dispose', self.onDisposeObjectCallback );
+
+		};
+
 		this.getOutputCallback = function ( outputNode ) {
 
 			// apply tone mapping and color spaces to the output
@@ -335,25 +397,12 @@ export class WebGLNodesHandler {
 			// updated once per frame.
 			renderer.info.render.frame ++;
 
-			// update the uniform groups and nodes for the program if they're available before rendering
-			if ( renderer.properties.has( this ) ) {
-
-				const currentProgram = renderer.properties.get( this ).currentProgram;
-				const programs = self.programCache.get( this );
-				if ( programs && programs.has( currentProgram ) ) {
-
-					// update the nodes for the current object
-					self.updateNodes( programs.get( currentProgram ) );
-
-				}
-
-			}
-
+			// force a program update since "needsUpdate" has no effect on node material instances
 			const objectHash = getObjectHash( object );
 			if ( this.prevObjectHash !== objectHash ) {
 
 				this.prevObjectHash = objectHash;
-				this.needsUpdate = true;
+				renderer.properties.get( this ).__version = - 1;
 
 			}
 
@@ -380,36 +429,41 @@ export class WebGLNodesHandler {
 
 	}
 
-	onUpdateProgram( material, program, materialProperties ) {
+	getProgramData( material, object, programCacheKey ) {
 
-		const { programCache } = this;
-		if ( ! programCache.has( material ) ) {
+		const programs = this.programCache.get( material );
+		const cacheKey = programCacheKey + getGeometryCacheKeys( object.geometry ).morphTargets;
+		return programs && ( programs.get( cacheKey ) || programs.get( cacheKey + object.uuid ) );
 
-			programCache.set( material, new Map() );
+	}
 
-		}
+	// updates the nodes and uniforms before an object is drawn, returning whether the material uniforms must be uploaded
+	updateForRender( material, object, program, materialProperties ) {
 
-		const programs = programCache.get( material );
-		if ( ! programs.has( program ) ) {
+		let programData = this.getProgramData( material, object, program.cacheKey );
+		if ( ! programData ) {
 
-			const builder = material._latestBuilder;
-			const uniforms = materialProperties.uniforms;
-			programs.set( program, {
-				uniformsGroups: this.collectUniformsGroups( builder ),
-				uniforms: uniforms,
-				uniformsList: generateUniformsList( program, uniforms ),
-				updateNodes: builder.updateNodes,
-				updateBeforeNodes: builder.updateBeforeNodes,
-				updateAfterNodes: builder.updateAfterNodes,
-			} );
+			// the program was built for another object
+			this.build( material, object, {}, program.cacheKey );
+			programData = this.getProgramData( material, object, program.cacheKey );
 
 		}
 
-		const { uniformsGroups, uniforms, uniformsList } = programs.get( program );
+		if ( programData.uniformsList === null ) {
+
+			programData.uniformsList = generateUniformsList( program, programData.uniforms );
+
+		}
+
+		const needsUpload = materialProperties.programData !== programData;
+		const { uniformsGroups, uniforms, uniformsList } = programData;
 		material.uniformsGroups = uniformsGroups;
 		materialProperties.uniforms = uniforms;
 		materialProperties.uniformsList = uniformsList;
-		this.updateNodes( programs.get( program ) );
+		materialProperties.programData = programData;
+		this.updateNodes( programData );
+
+		return needsUpload;
 
 	}
 
@@ -479,13 +533,15 @@ export class WebGLNodesHandler {
 
 	}
 
-	build( material, object, parameters ) {
+	build( material, object, parameters, programCacheKey ) {
 
 		const {
 			nodeFrame,
 			renderer,
 			getOutputCallback,
 			onDisposeMaterialCallback,
+			onDisposeObjectCallback,
+			programCache,
 			renderStack,
 		} = this;
 
@@ -524,10 +580,35 @@ export class WebGLNodesHandler {
 		nodeFrame.material = material;
 		nodeFrame.object = object;
 
-		// set up callbacks for uniforms and node updates
-		material._latestBuilder = builder;
-		material.addEventListener( 'dispose', onDisposeMaterialCallback );
-		this.updateNodes( builder );
+		// save the data for uniforms and node updates
+		const programData = {
+			uniformsGroups: this.collectUniformsGroups( builder ),
+			uniforms: parameters.uniforms,
+			uniformsList: null,
+			updateNodes: builder.updateNodes,
+			updateBeforeNodes: builder.updateBeforeNodes,
+			updateAfterNodes: builder.updateAfterNodes,
+			objectId: null,
+		};
+
+		// builds that use data from the object, like instance matrices, can't be used with other objects
+		let cacheKey = programCacheKey + getGeometryCacheKeys( object.geometry ).morphTargets;
+		if ( builder.objectSpecific ) {
+
+			cacheKey += object.uuid;
+			programData.objectId = object.uuid;
+			object.addEventListener( 'dispose', onDisposeObjectCallback );
+
+		}
+
+		if ( ! programCache.has( material ) ) {
+
+			programCache.set( material, new Map() );
+			material.addEventListener( 'dispose', onDisposeMaterialCallback );
+
+		}
+
+		programCache.get( material ).set( cacheKey, programData );
 
 	}
 
@@ -641,9 +722,8 @@ export class WebGLNodesHandler {
 
 	updateAfter( material, object ) {
 
-		const { nodeFrame, programCache, renderer } = this;
-		const { currentProgram } = renderer.properties.get( material );
-		const { updateAfterNodes } = programCache.get( material ).get( currentProgram );
+		const { nodeFrame, renderer } = this;
+		const { updateAfterNodes } = renderer.properties.get( material ).programData;
 
 		nodeFrame.material = material;
 		nodeFrame.object = object;
