@@ -20,6 +20,7 @@ import {
 import {
 	NodeUtils,
 	NodeFrame,
+	NodeUpdateType,
 	Lighting,
 	InspectorBase,
 	GLSLNodeBuilder,
@@ -45,24 +46,15 @@ function getObjectHash( object ) {
 
 }
 
-// Returns the cache key for sharing node builds: the program cache key plus the resources embedded in a build
-function getNodeBuilderCacheKey( material, object, programCacheKey ) {
+// Mirrors the morph target key in RenderObject.getGeometryCacheKey from WebGPURenderer. Morph targets are stored in
+// textures so node builds can only be shared if the targets are equal
+function getMorphTargetsCacheKey( geometry ) {
 
-	const { morphAttributes } = object.geometry;
-	let cacheKey = programCacheKey;
-
-	// mirrors RenderObject.getGeometryCacheKey from WebGPURenderer. Morph targets are stored in textures so builds
-	// can only be shared if the targets are equal
+	const { morphAttributes } = geometry;
+	let cacheKey = '';
 	for ( const name of Object.keys( morphAttributes ).sort() ) {
 
 		cacheKey += ',morph-' + name + ',' + morphAttributes[ name ].map( attribute => attribute.id ).join();
-
-	}
-
-	// environment maps do not automatically update
-	if ( material.envMap ) {
-
-		cacheKey += ',' + material.envMap.uuid;
 
 	}
 
@@ -304,7 +296,7 @@ export class WebGLNodesHandler {
 		this.sceneContexts = new WeakMap();
 		this.programCache = new Map();
 		this.nodeBuilderCache = new Map();
-		this.nodeBuilderStates = new WeakMap();
+		this.materialBuilderInfo = new WeakMap();
 		this.renderStack = [];
 
 		const self = this;
@@ -325,20 +317,20 @@ export class WebGLNodesHandler {
 			}
 
 			// release the node builds, removing those that are no longer used by any material
-			const { nodeBuilderCache, nodeBuilderStates } = self;
-			nodeBuilderStates.get( this ).forEach( nodeBuilderState => {
+			const { nodeBuilderCache, materialBuilderInfo } = self;
+			materialBuilderInfo.get( this ).forEach( builderInfo => {
 
-				nodeBuilderState.usedTimes --;
+				builderInfo.usedTimes --;
 
-				if ( nodeBuilderState.usedTimes === 0 ) {
+				if ( builderInfo.usedTimes === 0 ) {
 
-					nodeBuilderCache.delete( nodeBuilderState.cacheKey );
+					nodeBuilderCache.delete( builderInfo.cacheKey );
 
 				}
 
 			} );
 
-			nodeBuilderStates.delete( this );
+			materialBuilderInfo.delete( this );
 
 			this.removeEventListener( 'dispose', self.onDisposeMaterialCallback );
 
@@ -375,8 +367,8 @@ export class WebGLNodesHandler {
 				if ( programs && programs.has( currentProgram ) ) {
 
 					// update the nodes for the current object
-					const { updateNodes } = programs.get( currentProgram );
-					self.updateNodes( updateNodes );
+					const { builder } = programs.get( currentProgram );
+					self.updateNodes( builder );
 
 				}
 
@@ -431,16 +423,16 @@ export class WebGLNodesHandler {
 				uniformsGroups: this.collectUniformsGroups( builder ),
 				uniforms: uniforms,
 				uniformsList: generateUniformsList( program, uniforms ),
-				updateNodes: builder.updateNodes,
+				builder: builder,
 			} );
 
 		}
 
-		const { uniformsGroups, uniforms, uniformsList, updateNodes } = programs.get( program );
+		const { uniformsGroups, uniforms, uniformsList, builder } = programs.get( program );
 		material.uniformsGroups = uniformsGroups;
 		materialProperties.uniforms = uniforms;
 		materialProperties.uniformsList = uniformsList;
-		this.updateNodes( updateNodes );
+		this.updateNodes( builder );
 
 	}
 
@@ -509,7 +501,7 @@ export class WebGLNodesHandler {
 			onDisposeMaterialCallback,
 			renderStack,
 			nodeBuilderCache,
-			nodeBuilderStates,
+			materialBuilderInfo,
 		} = this;
 
 		const {
@@ -529,9 +521,9 @@ export class WebGLNodesHandler {
 		nodeFrame.object = object;
 
 		// mirrors NodeManager.getForRender from WebGPURenderer
-		const cacheKey = getNodeBuilderCacheKey( material, object, programCacheKey );
-		let nodeBuilderState = nodeBuilderCache.get( cacheKey );
-		if ( nodeBuilderState === undefined ) {
+		const cacheKey = programCacheKey + getMorphTargetsCacheKey( object.geometry );
+		let builderInfo = nodeBuilderCache.get( cacheKey );
+		if ( builderInfo === undefined ) {
 
 			// create & run the builder
 			const builder = new WebGLNodeBuilder( object, renderer );
@@ -544,27 +536,27 @@ export class WebGLNodesHandler {
 			builder.context.getOutput = getOutputCallback;
 			builder.build();
 
-			nodeBuilderState = { builder, cacheKey, usedTimes: 0 };
+			builderInfo = { builder, cacheKey, usedTimes: 0 };
 
 			if ( builder.objectSpecific === false ) {
 
-				nodeBuilderCache.set( cacheKey, nodeBuilderState );
+				nodeBuilderCache.set( cacheKey, builderInfo );
 
 			}
 
 		}
 
-		nodeBuilderState.usedTimes ++;
+		builderInfo.usedTimes ++;
 
-		if ( ! nodeBuilderStates.has( material ) ) {
+		if ( ! materialBuilderInfo.has( material ) ) {
 
-			nodeBuilderStates.set( material, [] );
+			materialBuilderInfo.set( material, [] );
 
 		}
 
-		nodeBuilderStates.get( material ).push( nodeBuilderState );
+		materialBuilderInfo.get( material ).push( builderInfo );
 
-		const { builder } = nodeBuilderState;
+		const { builder } = builderInfo;
 
 		// update the shader parameters and geometry for program creation and rendering
 		this.updateShaderParameters( builder, parameters );
@@ -577,7 +569,7 @@ export class WebGLNodesHandler {
 		// set up callbacks for uniforms and node updates
 		material._latestBuilder = builder;
 		material.addEventListener( 'dispose', onDisposeMaterialCallback );
-		this.updateNodes( builder.updateNodes );
+		this.updateNodes( builder );
 
 	}
 
@@ -664,12 +656,29 @@ export class WebGLNodesHandler {
 
 	}
 
-	updateNodes( updateNodes ) {
+	updateNodes( builder ) {
+
+		const { nodeFrame } = this;
+		const { material, object } = nodeFrame;
+		nodeFrame.renderId ++;
+
+		// update nodes before render. Other update types use WebGPURenderer functions to render intermediate passes
+		for ( const node of builder.updateBeforeNodes ) {
+
+			if ( node.getUpdateBeforeType() === NodeUpdateType.OBJECT ) {
+
+				nodeFrame.updateBeforeNode( node );
+
+			}
+
+		}
+
+		// reset node frame settings to account for any intermediate renders
+		nodeFrame.material = material;
+		nodeFrame.object = object;
 
 		// update nodes for render
-		const { nodeFrame } = this;
-		nodeFrame.renderId ++;
-		for ( const node of updateNodes ) {
+		for ( const node of builder.updateNodes ) {
 
 			nodeFrame.updateNode( node );
 
