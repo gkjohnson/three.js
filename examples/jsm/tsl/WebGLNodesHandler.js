@@ -510,7 +510,15 @@ export class WebGLNodesHandler {
 
 		// reuse the node build of materials with the same program parameters, such as instances of the same node
 		// material, since their uniform nodes are updated for each material before it renders
-		const cacheKey = getParametersCacheKey( parameters );
+		let cacheKey = getParametersCacheKey( parameters );
+
+		// builds for instanced and morphed meshes use the object's own data so they can't be shared between objects
+		if ( object.isInstancedMesh || object.morphTargetInfluences ) {
+
+			cacheKey += object.uuid;
+
+		}
+
 		let entry = builderCache.get( cacheKey );
 		if ( entry === undefined ) {
 
