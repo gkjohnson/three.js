@@ -45,23 +45,28 @@ function getObjectHash( object ) {
 
 }
 
-// Returns a key for the primitive program parameters, which include the material's custom program cache key, so
-// materials with the same key generate the same shader
-function getParametersCacheKey( parameters ) {
+// Returns the cache key for sharing node builds: the program cache key plus the resources embedded in a build
+function getNodeBuilderCacheKey( material, object, programCacheKey ) {
 
-	let key = '';
-	for ( const name in parameters ) {
+	const { morphAttributes } = object.geometry;
+	let cacheKey = programCacheKey;
 
-		const value = parameters[ name ];
-		if ( typeof value !== 'object' && typeof value !== 'function' ) {
+	// mirrors RenderObject.getGeometryCacheKey from WebGPURenderer. Morph targets are stored in textures so builds
+	// can only be shared if the targets are equal
+	for ( const name of Object.keys( morphAttributes ).sort() ) {
 
-			key += value + ',';
-
-		}
+		cacheKey += ',morph-' + name + ',' + morphAttributes[ name ].map( attribute => attribute.id ).join();
 
 	}
 
-	return key;
+	// environment maps do not automatically update
+	if ( material.envMap ) {
+
+		cacheKey += ',' + material.envMap.uuid;
+
+	}
+
+	return cacheKey;
 
 }
 
@@ -298,8 +303,8 @@ export class WebGLNodesHandler {
 		this.nodeFrame = new NodeFrame();
 		this.sceneContexts = new WeakMap();
 		this.programCache = new Map();
-		this.builderCache = new Map();
-		this.builderCacheKeys = new WeakMap();
+		this.nodeBuilderCache = new Map();
+		this.nodeBuilderStates = new WeakMap();
 		this.renderStack = [];
 
 		const self = this;
@@ -319,7 +324,22 @@ export class WebGLNodesHandler {
 
 			}
 
-			self.releaseBuilder( this );
+			// release the node builds, removing those that are no longer used by any material
+			const { nodeBuilderCache, nodeBuilderStates } = self;
+			nodeBuilderStates.get( this ).forEach( nodeBuilderState => {
+
+				nodeBuilderState.usedTimes --;
+
+				if ( nodeBuilderState.usedTimes === 0 ) {
+
+					nodeBuilderCache.delete( nodeBuilderState.cacheKey );
+
+				}
+
+			} );
+
+			nodeBuilderStates.delete( this );
+
 			this.removeEventListener( 'dispose', self.onDisposeMaterialCallback );
 
 		};
@@ -480,7 +500,7 @@ export class WebGLNodesHandler {
 
 	}
 
-	build( material, object, parameters ) {
+	build( material, object, parameters, programCacheKey ) {
 
 		const {
 			nodeFrame,
@@ -488,8 +508,8 @@ export class WebGLNodesHandler {
 			getOutputCallback,
 			onDisposeMaterialCallback,
 			renderStack,
-			builderCache,
-			builderCacheKeys,
+			nodeBuilderCache,
+			nodeBuilderStates,
 		} = this;
 
 		const {
@@ -508,19 +528,10 @@ export class WebGLNodesHandler {
 		nodeFrame.material = material;
 		nodeFrame.object = object;
 
-		// reuse the node build of materials with the same program parameters, such as instances of the same node
-		// material, since their uniform nodes are updated for each material before it renders
-		let cacheKey = getParametersCacheKey( parameters );
-
-		// builds for instanced and morphed meshes use the object's own data so they can't be shared between objects
-		if ( object.isInstancedMesh || object.morphTargetInfluences ) {
-
-			cacheKey += object.uuid;
-
-		}
-
-		let entry = builderCache.get( cacheKey );
-		if ( entry === undefined ) {
+		// mirrors NodeManager.getForRender from WebGPURenderer
+		const cacheKey = getNodeBuilderCacheKey( material, object, programCacheKey );
+		let nodeBuilderState = nodeBuilderCache.get( cacheKey );
+		if ( nodeBuilderState === undefined ) {
 
 			// create & run the builder
 			const builder = new WebGLNodeBuilder( object, renderer );
@@ -533,20 +544,27 @@ export class WebGLNodesHandler {
 			builder.context.getOutput = getOutputCallback;
 			builder.build();
 
-			entry = { builder, count: 0 };
-			builderCache.set( cacheKey, entry );
+			nodeBuilderState = { builder, cacheKey, usedTimes: 0 };
+
+			if ( builder.objectSpecific === false ) {
+
+				nodeBuilderCache.set( cacheKey, nodeBuilderState );
+
+			}
 
 		}
 
-		if ( builderCacheKeys.get( material ) !== cacheKey ) {
+		nodeBuilderState.usedTimes ++;
 
-			this.releaseBuilder( material );
-			builderCacheKeys.set( material, cacheKey );
-			entry.count ++;
+		if ( ! nodeBuilderStates.has( material ) ) {
+
+			nodeBuilderStates.set( material, [] );
 
 		}
 
-		const { builder } = entry;
+		nodeBuilderStates.get( material ).push( nodeBuilderState );
+
+		const { builder } = nodeBuilderState;
 
 		// update the shader parameters and geometry for program creation and rendering
 		this.updateShaderParameters( builder, parameters );
@@ -560,27 +578,6 @@ export class WebGLNodesHandler {
 		material._latestBuilder = builder;
 		material.addEventListener( 'dispose', onDisposeMaterialCallback );
 		this.updateNodes( builder.updateNodes );
-
-	}
-
-	releaseBuilder( material ) {
-
-		// release the material's shared node build, deleting the build once no material uses it
-		const { builderCache, builderCacheKeys } = this;
-		const cacheKey = builderCacheKeys.get( material );
-		if ( cacheKey !== undefined ) {
-
-			const entry = builderCache.get( cacheKey );
-			entry.count --;
-			if ( entry.count === 0 ) {
-
-				builderCache.delete( cacheKey );
-
-			}
-
-			builderCacheKeys.delete( material );
-
-		}
 
 	}
 
